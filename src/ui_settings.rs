@@ -7,6 +7,7 @@ pub struct AppSettings {
     pub nav_animation: bool,
     pub background_playback: bool,
     pub algo_caching: bool,
+    pub redesigned_home: bool,
 }
 
 impl Default for AppSettings {
@@ -16,6 +17,7 @@ impl Default for AppSettings {
             nav_animation: true,
             background_playback: true,
             algo_caching: true,
+            redesigned_home: false,
         }
     }
 }
@@ -51,6 +53,21 @@ pub fn draw_settings_view(
         .show(ui, |ui| {
             ui.set_width((ui.available_width()).min(640.0));
             ui.label(egui::RichText::new("General").strong().size(16.0));
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("New Redesigned Home")
+                        .strong()
+                        .size(14.5),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    toggle_switch(ui, &mut settings.redesigned_home);
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {

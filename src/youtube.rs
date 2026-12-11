@@ -65,6 +65,20 @@ pub struct VideoItem {
 }
 
 #[derive(Debug, Clone)]
+pub enum ContinuationTarget {
+    Browse(String),
+    Search(String),
+    NextSeed { seeds: Vec<String>, idx: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedPage {
+    pub videos: Vec<VideoItem>,
+    pub shorts: Vec<VideoItem>,
+    pub continuation: Option<ContinuationTarget>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HlsQuality {
     pub label: String,
     pub height: u32,
@@ -121,6 +135,64 @@ impl StreamSource {
                 audio_tracks.iter().map(|a| a.label.clone()).collect()
             }
             _ => vec!["Default".to_string()],
+        }
+    }
+
+    pub fn default_quality_index(&self) -> usize {
+        match self {
+            StreamSource::Hls { qualities, .. } => {
+                if let Some(i) = qualities.iter().position(|q| q.height == 480) {
+                    return i;
+                }
+                if let Some((i, _)) = qualities
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| q.height > 0 && q.height <= 480)
+                    .max_by_key(|(_, q)| q.height)
+                {
+                    return i;
+                }
+                if let Some((i, _)) = qualities
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| q.height > 480)
+                    .min_by_key(|(_, q)| q.height)
+                {
+                    return i;
+                }
+                0
+            }
+            StreamSource::Direct { formats, .. } => {
+                if let Some(i) = formats.iter().position(|f| f.height == 480) {
+                    return i;
+                }
+                if let Some((i, _)) = formats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.height > 0 && f.height <= 480)
+                    .max_by_key(|(_, f)| f.height)
+                {
+                    return i;
+                }
+                formats.len().saturating_sub(1)
+            }
+        }
+    }
+
+    pub fn preview_quality_index(&self) -> usize {
+        match self {
+            StreamSource::Hls { qualities, .. } => {
+                if let Some(i) = qualities.iter().position(|q| q.height == 360) {
+                    return i;
+                }
+                self.default_quality_index()
+            }
+            StreamSource::Direct { formats, .. } => {
+                if let Some(i) = formats.iter().position(|f| f.height == 360) {
+                    return i;
+                }
+                self.default_quality_index()
+            }
         }
     }
 
@@ -205,7 +277,7 @@ pub fn fetch_feed(
     tab: FeedTab,
     algo_caching: bool,
     cache_snapshot: &AlgoCache,
-) -> Result<Vec<VideoItem>, String> {
+) -> Result<FeedPage, String> {
     if tab == FeedTab::Home {
         return fetch_home_feed(algo_caching, cache_snapshot);
     }
@@ -217,25 +289,30 @@ pub fn fetch_feed(
         FeedTab::News => "UCYfdidRxbB8Qhf0Nx7ioOYw",
         FeedTab::Sports => "UCEgdi0XIXXZ-qJOFPf4JSKw",
         FeedTab::Learning => "UCtFRv9O2AHqOZjjynzrv-xg",
-        FeedTab::Search => return Ok(Vec::new()),
+        FeedTab::Search => {
+            return Ok(FeedPage {
+                videos: Vec::new(),
+                shorts: Vec::new(),
+                continuation: None,
+            });
+        }
     };
 
-    browse_videos(browse_id, algo_caching)
+    browse_page(browse_id, algo_caching)
 }
 
-/// Fetches Home feed using YouTube's official Innertube recommendation algorithm:
-/// 1) `/youtubei/v1/next` seeded by recently watched videos (if caching is ON)
-/// 2) `/youtubei/v1/browse` (`FEwhat_to_watch`) using persistent `visitorData`
-fn fetch_home_feed(algo_caching: bool, cache: &AlgoCache) -> Result<Vec<VideoItem>, String> {
-    let mut combined = Vec::new();
+fn fetch_home_feed(algo_caching: bool, cache: &AlgoCache) -> Result<FeedPage, String> {
+    let mut combined_videos = Vec::new();
+    let mut combined_shorts = Vec::new();
     let mut seen: HashSet<String> = if algo_caching {
         cache.watched_ids.iter().cloned().collect()
     } else {
         HashSet::new()
     };
+    let mut seen_shorts = HashSet::new();
+    let mut browse_cont: Option<ContinuationTarget> = None;
 
     if algo_caching && !cache.watched_ids.is_empty() {
-        // Query YouTube's official /next recommendation engine for the top 3 recently watched videos
         let mut lists: Vec<Vec<VideoItem>> = Vec::new();
         for vid in cache.watched_ids.iter().take(3) {
             if let Ok(rel) = fetch_related_videos(vid, true) {
@@ -245,61 +322,231 @@ fn fetch_home_feed(algo_caching: bool, cache: &AlgoCache) -> Result<Vec<VideoIte
             }
         }
 
-        // Also pull FEwhat_to_watch with the user's persistent visitorData
-        if let Ok(home_browse) = browse_videos("FEwhat_to_watch", true) {
-            if !home_browse.is_empty() {
-                lists.push(home_browse);
+        if let Ok(home_page) = browse_page("FEwhat_to_watch", true) {
+            for s in home_page.shorts {
+                if seen_shorts.insert(s.id.clone()) {
+                    combined_shorts.push(s);
+                }
             }
+            if !home_page.videos.is_empty() {
+                lists.push(home_page.videos);
+            }
+            browse_cont = home_page.continuation;
         }
 
-        // Round-robin interleave so suggestions span all recent watches cleanly
         let max_len = lists.iter().map(|l| l.len()).max().unwrap_or(0);
         for idx in 0..max_len {
             for list in &lists {
                 if let Some(item) = list.get(idx) {
                     if seen.insert(item.id.clone()) {
-                        combined.push(item.clone());
+                        combined_videos.push(item.clone());
                     }
                 }
             }
         }
-
-        if !combined.is_empty() {
-            return Ok(combined);
-        }
     }
 
-    // Also mix recent search query results if no watch history yet while caching is ON
-    if algo_caching && !cache.search_queries.is_empty() {
+    if combined_videos.is_empty() && algo_caching && !cache.search_queries.is_empty() {
         if let Some(last_q) = cache.search_queries.first() {
-            if let Ok(list) = search_videos(last_q, true) {
-                for item in list {
-                    if seen.insert(item.id.clone()) {
-                        combined.push(item);
+            if let Ok(page) = search_page(last_q, true) {
+                for v in page.videos {
+                    if seen.insert(v.id.clone()) {
+                        combined_videos.push(v);
                     }
                 }
-                if !combined.is_empty() {
-                    return Ok(combined);
+                for s in page.shorts {
+                    if seen_shorts.insert(s.id.clone()) {
+                        combined_shorts.push(s);
+                    }
+                }
+                if browse_cont.is_none() {
+                    browse_cont = page.continuation;
                 }
             }
         }
     }
 
-    // Neutral fallback when unpersonalized or cleared
-    let mut videos = browse_videos("FEwhat_to_watch", algo_caching)?;
-    if videos.is_empty() {
-        if let Ok(explore) = browse_videos("FEexplore", algo_caching) {
-            videos = explore;
+    if combined_videos.is_empty() {
+        let mut page = browse_page("FEwhat_to_watch", algo_caching)?;
+        if page.videos.is_empty() {
+            if let Ok(explore) = browse_page("FEexplore", algo_caching) {
+                page = explore;
+            }
+        }
+        if page.videos.is_empty() {
+            page = search_page("popular music gaming tech 2026", algo_caching)?;
+        }
+        combined_videos = page.videos;
+        for s in page.shorts {
+            if seen_shorts.insert(s.id.clone()) {
+                combined_shorts.push(s);
+            }
+        }
+        if browse_cont.is_none() {
+            browse_cont = page.continuation;
         }
     }
-    if videos.is_empty() {
-        videos = search_videos("popular music gaming tech 2026", algo_caching)?;
+
+    if combined_shorts.len() < 4 {
+        let query = if algo_caching && !cache.search_queries.is_empty() {
+            format!("{} #shorts", cache.search_queries[0])
+        } else {
+            "#shorts trending".to_string()
+        };
+        if let Ok(sp) = search_page(&query, algo_caching) {
+            for s in sp.shorts {
+                if seen_shorts.insert(s.id.clone()) {
+                    combined_shorts.push(s);
+                }
+            }
+        }
     }
 
-    Ok(videos)
+    if browse_cont.is_none() {
+        let mut seeds = if algo_caching && !cache.watched_ids.is_empty() {
+            cache.watched_ids.clone()
+        } else {
+            Vec::new()
+        };
+        for v in combined_videos.iter().take(6) {
+            if !seeds.contains(&v.id) {
+                seeds.push(v.id.clone());
+            }
+        }
+        if !seeds.is_empty() {
+            browse_cont = Some(ContinuationTarget::NextSeed { seeds, idx: 0 });
+        }
+    }
+
+    Ok(FeedPage {
+        videos: combined_videos,
+        shorts: combined_shorts,
+        continuation: browse_cont,
+    })
 }
 
-/// Calls YouTube's official `/youtubei/v1/next` endpoint to get related / suggested videos.
+pub fn fetch_continuation(
+    target: ContinuationTarget,
+    algo_caching: bool,
+) -> Result<FeedPage, String> {
+    match target {
+        ContinuationTarget::Browse(token) => post_continuation(
+            "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            &token,
+            algo_caching,
+            true,
+        ),
+        ContinuationTarget::Search(token) => post_continuation(
+            "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            &token,
+            algo_caching,
+            false,
+        ),
+        ContinuationTarget::NextSeed { seeds, idx } => {
+            if seeds.is_empty() {
+                return Ok(FeedPage {
+                    videos: Vec::new(),
+                    shorts: Vec::new(),
+                    continuation: None,
+                });
+            }
+            let seed = &seeds[idx % seeds.len()];
+            let mut videos = fetch_related_videos(seed, algo_caching).unwrap_or_default();
+            let mut next_seeds = seeds.clone();
+            for v in videos.iter().take(3) {
+                if next_seeds.len() < 24 && !next_seeds.contains(&v.id) {
+                    next_seeds.push(v.id.clone());
+                }
+            }
+            let next_idx = idx + 1;
+            let next_cont = if next_idx < 40 {
+                Some(ContinuationTarget::NextSeed {
+                    seeds: next_seeds,
+                    idx: next_idx,
+                })
+            } else {
+                None
+            };
+            videos.truncate(18);
+            Ok(FeedPage {
+                videos,
+                shorts: Vec::new(),
+                continuation: next_cont,
+            })
+        }
+    }
+}
+
+fn post_continuation(
+    endpoint: &str,
+    token: &str,
+    use_visitor: bool,
+    is_browse: bool,
+) -> Result<FeedPage, String> {
+    let mut client = json!({
+        "clientName": "WEB",
+        "clientVersion": "2.20260708.00.00",
+        "hl": "en",
+        "gl": "US"
+    });
+    if use_visitor {
+        if let Some(vd) = current_visitor_data() {
+            client["visitorData"] = json!(vd);
+        }
+    }
+
+    let payload = json!({
+        "context": { "client": client },
+        "continuation": token
+    });
+
+    let mut req = ureq::post(endpoint)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        )
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/");
+
+    if use_visitor {
+        if let Some(vd) = current_visitor_data() {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+    }
+
+    let data: Value = req
+        .send_json(&payload)
+        .map_err(|e| format!("Pagination request failed: {e}"))?
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("Failed to parse continuation JSON: {e}"))?;
+
+    if use_visitor {
+        save_visitor_data(&data);
+    }
+
+    let mut videos = Vec::new();
+    let mut shorts = Vec::new();
+    let mut seen_v = HashSet::new();
+    let mut seen_s = HashSet::new();
+    collect_media(&data, &mut videos, &mut seen_v, &mut shorts, &mut seen_s);
+
+    let next_token = find_continuation_token(&data);
+    let continuation = next_token.map(|t| {
+        if is_browse {
+            ContinuationTarget::Browse(t)
+        } else {
+            ContinuationTarget::Search(t)
+        }
+    });
+
+    Ok(FeedPage {
+        videos,
+        shorts,
+        continuation,
+    })
+}
+
 pub fn fetch_related_videos(video_id: &str, use_visitor: bool) -> Result<Vec<VideoItem>, String> {
     let mut client = json!({
         "clientName": "WEB",
@@ -344,21 +591,29 @@ pub fn fetch_related_videos(video_id: &str, use_visitor: bool) -> Result<Vec<Vid
     }
 
     let mut videos = Vec::new();
-    let mut seen = HashSet::new();
-    seen.insert(video_id.to_string());
+    let mut shorts = Vec::new();
+    let mut seen_v = HashSet::new();
+    let mut seen_s = HashSet::new();
+    seen_v.insert(video_id.to_string());
 
     if let Some(secondary) = data
         .pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results")
     {
-        collect_videos(secondary, &mut videos, &mut seen);
+        collect_media(
+            secondary,
+            &mut videos,
+            &mut seen_v,
+            &mut shorts,
+            &mut seen_s,
+        );
     } else {
-        collect_videos(&data, &mut videos, &mut seen);
+        collect_media(&data, &mut videos, &mut seen_v, &mut shorts, &mut seen_s);
     }
 
     Ok(videos)
 }
 
-fn browse_videos(browse_id: &str, use_visitor: bool) -> Result<Vec<VideoItem>, String> {
+fn browse_page(browse_id: &str, use_visitor: bool) -> Result<FeedPage, String> {
     let mut client = json!({
         "clientName": "WEB",
         "clientVersion": "2.20260708.00.00",
@@ -402,12 +657,21 @@ fn browse_videos(browse_id: &str, use_visitor: bool) -> Result<Vec<VideoItem>, S
     }
 
     let mut videos = Vec::new();
-    let mut seen = HashSet::new();
-    collect_videos(&data, &mut videos, &mut seen);
-    Ok(videos)
+    let mut shorts = Vec::new();
+    let mut seen_v = HashSet::new();
+    let mut seen_s = HashSet::new();
+    collect_media(&data, &mut videos, &mut seen_v, &mut shorts, &mut seen_s);
+
+    let continuation = find_continuation_token(&data).map(ContinuationTarget::Browse);
+
+    Ok(FeedPage {
+        videos,
+        shorts,
+        continuation,
+    })
 }
 
-pub fn search_videos(query: &str, use_visitor: bool) -> Result<Vec<VideoItem>, String> {
+pub fn search_page(query: &str, use_visitor: bool) -> Result<FeedPage, String> {
     let mut client = json!({
         "clientName": "WEB",
         "clientVersion": "2.20260708.00.00",
@@ -443,9 +707,51 @@ pub fn search_videos(query: &str, use_visitor: bool) -> Result<Vec<VideoItem>, S
     }
 
     let mut videos = Vec::new();
-    let mut seen = HashSet::new();
-    collect_videos(&data, &mut videos, &mut seen);
-    Ok(videos)
+    let mut shorts = Vec::new();
+    let mut seen_v = HashSet::new();
+    let mut seen_s = HashSet::new();
+    collect_media(&data, &mut videos, &mut seen_v, &mut shorts, &mut seen_s);
+
+    let continuation = find_continuation_token(&data).map(ContinuationTarget::Search);
+
+    Ok(FeedPage {
+        videos,
+        shorts,
+        continuation,
+    })
+}
+
+fn find_continuation_token(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(cont) = map.get("continuationItemRenderer") {
+                if let Some(token) = cont
+                    .pointer("/continuationEndpoint/continuationCommand/token")
+                    .and_then(|v| v.as_str())
+                {
+                    return Some(token.to_string());
+                }
+            }
+            for (k, v) in map {
+                if k == "trackingParams" || k == "responseContext" {
+                    continue;
+                }
+                if let Some(tok) = find_continuation_token(v) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(tok) = find_continuation_token(v) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn save_visitor_data(data: &Value) {
@@ -588,7 +894,6 @@ fn fetch_player_source(
         return Err(format!("YouTube refused playback ({status}): {reason}"));
     }
 
-    // Register playback with YouTube's visitorData session when Algorithm Caching is ON
     if algo_caching {
         if let Some(base) = data
             .pointer("/playbackTracking/videostatsPlaybackUrl/baseUrl")
@@ -847,14 +1152,37 @@ fn serve_m3u8_localhost(body: String) -> (String, Arc<AtomicBool>) {
     (format!("http://127.0.0.1:{port}/master.m3u8"), stop)
 }
 
-fn collect_videos(node: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<String>) {
+fn collect_media(
+    node: &Value,
+    videos: &mut Vec<VideoItem>,
+    seen_v: &mut HashSet<String>,
+    shorts: &mut Vec<VideoItem>,
+    seen_s: &mut HashSet<String>,
+) {
     match node {
         Value::Object(map) => {
+            if let Some(sh) = map.get("shortsLockupViewModel") {
+                if let Some(item) = parse_shorts_lockup(sh) {
+                    if seen_s.insert(item.id.clone()) {
+                        shorts.push(item);
+                    }
+                }
+                return;
+            }
+            if let Some(rl) = map.get("reelItemRenderer") {
+                if let Some(item) = parse_reel_item(rl) {
+                    if seen_s.insert(item.id.clone()) {
+                        shorts.push(item);
+                    }
+                }
+                return;
+            }
+
             for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer"] {
                 if let Some(vr) = map.get(key) {
                     if let Some(item) = parse_video_renderer(vr) {
-                        if seen.insert(item.id.clone()) {
-                            out.push(item);
+                        if seen_v.insert(item.id.clone()) {
+                            videos.push(item);
                         }
                     }
                     return;
@@ -863,8 +1191,8 @@ fn collect_videos(node: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<Str
 
             if let Some(lk) = map.get("lockupViewModel") {
                 if let Some(item) = parse_lockup_view_model(lk) {
-                    if seen.insert(item.id.clone()) {
-                        out.push(item);
+                    if seen_v.insert(item.id.clone()) {
+                        videos.push(item);
                     }
                 }
                 return;
@@ -874,16 +1202,74 @@ fn collect_videos(node: &Value, out: &mut Vec<VideoItem>, seen: &mut HashSet<Str
                 if k == "trackingParams" || k == "responseContext" {
                     continue;
                 }
-                collect_videos(v, out, seen);
+                collect_media(v, videos, seen_v, shorts, seen_s);
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_videos(v, out, seen);
+                collect_media(v, videos, seen_v, shorts, seen_s);
             }
         }
         _ => {}
     }
+}
+
+fn parse_shorts_lockup(sh: &Value) -> Option<VideoItem> {
+    let id = sh
+        .pointer("/onTap/innertubeCommand/reelWatchEndpoint/videoId")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            sh.get("entityId")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.strip_prefix("shorts-shelf-item-"))
+        })?
+        .to_string();
+
+    let title = sh
+        .pointer("/overlayMetadata/primaryText/content")
+        .and_then(|v| v.as_str())
+        .or_else(|| sh.get("accessibilityText").and_then(|v| v.as_str()))
+        .unwrap_or("Short")
+        .to_string();
+
+    let channel = sh
+        .pointer("/overlayMetadata/secondaryText/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Shorts")
+        .to_string();
+
+    let thumbnail_url = sh
+        .pointer("/thumbnail/sources/0/url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/oar2.jpg"));
+
+    Some(VideoItem {
+        id,
+        title,
+        channel,
+        duration_text: "SHORTS".to_string(),
+        thumbnail_url,
+    })
+}
+
+fn parse_reel_item(rl: &Value) -> Option<VideoItem> {
+    let id = rl.get("videoId")?.as_str()?.to_string();
+    let title = extract_text(rl.get("headline")).unwrap_or_else(|| "Short".to_string());
+    let channel = extract_text(rl.get("viewCountText")).unwrap_or_else(|| "Shorts".to_string());
+    let thumbnail_url = rl
+        .pointer("/thumbnail/thumbnails/0/url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/oar2.jpg"));
+
+    Some(VideoItem {
+        id,
+        title,
+        channel,
+        duration_text: "SHORTS".to_string(),
+        thumbnail_url,
+    })
 }
 
 fn parse_video_renderer(vr: &Value) -> Option<VideoItem> {

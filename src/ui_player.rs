@@ -143,7 +143,6 @@ pub fn draw_player_view(
     let right_w = (avail.x - left_w - gap).max(360.0);
 
     ui.horizontal_top(|ui| {
-        // Left column: Back, Title, Channel, Shortcuts, and YouTube's official Up Next suggestions
         ui.allocate_ui(egui::vec2(left_w, avail.y), |ui| {
             ui.vertical(|ui| {
                 if ui.button("← Back").clicked() {
@@ -225,7 +224,6 @@ pub fn draw_player_view(
 
         ui.add_space(gap);
 
-        // Right column: Video player + Capsule control bar
         ui.allocate_ui(egui::vec2(right_w, avail.y), |ui| {
             ui.vertical(|ui| {
                 if is_opening {
@@ -475,8 +473,6 @@ fn update_video_texture(ui: &egui::Ui, player: &Player, state: &mut PlayerUiStat
     }
 }
 
-/// Capsule dock matching `input_file_1.png` & `input_file_2.png`:
-/// ( ○ Play/Pause )  ──[▭]──  ──[▭]──  [ Quality ]  [ Audio ]  [ ╭ ╮ F ╰ ╯ ]
 #[allow(clippy::too_many_arguments)]
 fn draw_capsule_bar(
     ui: &mut egui::Ui,
@@ -497,7 +493,6 @@ fn draw_capsule_bar(
     let (dock_rect, _) =
         ui.allocate_exact_size(egui::vec2(total_width, dock_h), egui::Sense::hover());
 
-    // Outer capsule housing with 3D drop shadow + top lit rim
     let painter = ui.painter();
     painter.rect_filled(
         dock_rect.translate(egui::vec2(0.0, 3.0)),
@@ -518,21 +513,19 @@ fn draw_capsule_bar(
         egui::StrokeKind::Inside,
     );
 
-    // Element sizes matching the reference layout
-    let play_size = 38.0; // Large true circle on the left
+    let play_size = 38.0;
     let vol_w = 108.0;
-    let qual_w = 70.0;
-    let audio_w = 96.0;
-    let fs_size = 38.0; // Rounded square on the right
+    let qual_w = 68.0;
+    let audio_w = 94.0;
+    let fs_w = 56.0;
     let box_h = 30.0;
 
-    let fixed_total = pad_x * 2.0 + play_size + vol_w + qual_w + audio_w + fs_size + gap * 5.0;
+    let fixed_total = pad_x * 2.0 + play_size + vol_w + qual_w + audio_w + fs_w + gap * 5.0;
     let seek_w = (total_width - fixed_total).max(96.0);
 
     let cy = dock_rect.center().y;
     let mut x = dock_rect.left() + pad_x;
 
-    // 1) Large circular Play / Pause button
     let play_rect = egui::Rect::from_min_size(
         egui::pos2(x, cy - play_size * 0.5),
         egui::vec2(play_size, play_size),
@@ -546,7 +539,6 @@ fn draw_capsule_bar(
     }
     x += play_size + gap;
 
-    // 2) Video skip / seek line slider with vertical rounded-rect fader thumb
     let seek_rect = egui::Rect::from_min_size(egui::pos2(x, cy - 16.0), egui::vec2(seek_w, 32.0));
     let dur_secs = dur.as_secs_f64().max(1.0);
     let live_ratio = (pos.as_secs_f64() / dur_secs).clamp(0.0, 1.0) as f32;
@@ -588,7 +580,6 @@ fn draw_capsule_bar(
     }
     x += seek_w + gap;
 
-    // 3) Volume line slider with mute speaker + vertical rounded-rect fader thumb
     let vol_rect = egui::Rect::from_min_size(egui::pos2(x, cy - 16.0), egui::vec2(vol_w, 32.0));
     let mute_w = 24.0;
     let mute_rect = egui::Rect::from_min_size(vol_rect.min, egui::vec2(mute_w, 32.0));
@@ -623,12 +614,11 @@ fn draw_capsule_bar(
     }
     x += vol_w + gap;
 
-    // 4) Quality rounded-rectangle button
     let qualities = sess.source.quality_labels();
     let q_label = qualities
         .get(sess.quality_idx)
         .cloned()
-        .unwrap_or_else(|| "Auto".to_string());
+        .unwrap_or_else(|| "480p".to_string());
     let qual_rect =
         egui::Rect::from_min_size(egui::pos2(x, cy - box_h * 0.5), egui::vec2(qual_w, box_h));
     let qual_resp = ui.interact(qual_rect, ui.id().with("cap_qual"), egui::Sense::click());
@@ -650,7 +640,6 @@ fn draw_capsule_bar(
     }
     x += qual_w + gap;
 
-    // 5) Audio language rounded-rectangle button
     let langs = sess.source.audio_labels();
     let a_label = langs
         .get(sess.audio_idx)
@@ -678,22 +667,24 @@ fn draw_capsule_bar(
     }
     x += audio_w + gap;
 
-    // 6) Rounded-square Fullscreen button matching `input_file_2.png` (4 curved corner arcs + bold F)
-    let fs_rect = egui::Rect::from_min_size(
-        egui::pos2(x, cy - fs_size * 0.5),
-        egui::vec2(fs_size, fs_size),
-    );
+    let fs_rect =
+        egui::Rect::from_min_size(egui::pos2(x, cy - box_h * 0.5), egui::vec2(fs_w, box_h));
     let fs_resp = ui
         .interact(fs_rect, ui.id().with("cap_fs"), egui::Sense::click())
         .on_hover_text("Fullscreen (F)");
-    let fs_inner = paint_depth_button(ui.painter(), fs_rect, 9.5, &fs_resp, is_fullscreen);
-    paint_fullscreen_f_icon(ui.painter(), fs_inner, is_fullscreen);
+    let fs_inner = paint_depth_button(ui.painter(), fs_rect, 7.5, &fs_resp, is_fullscreen);
+    ui.painter().text(
+        fs_inner.center(),
+        egui::Align2::CENTER_CENTER,
+        if is_fullscreen { "Exit" } else { "Full" },
+        egui::FontId::proportional(12.5),
+        egui::Color32::from_gray(238),
+    );
     if fs_resp.clicked() {
         state.open_menu = None;
         *action = PlayerAction::ToggleFullscreen;
     }
 
-    // Floating upward selector popups for Quality & Audio
     if let Some(menu) = state.open_menu {
         let (anchor, items, selected_idx) = match menu {
             PlayerMenu::Quality => (qual_rect, &qualities, sess.quality_idx),
@@ -779,8 +770,6 @@ fn draw_capsule_bar(
     }
 }
 
-/// Paints a tactile 3D raised button (circle, rounded rect, or rounded square)
-/// with drop shadow, top highlight bevel, and physical press-down offset.
 fn paint_depth_button(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -801,7 +790,6 @@ fn paint_depth_button(
 
     let body_rect = rect.translate(egui::vec2(0.0, press_y));
 
-    // Bottom drop shadow
     painter.rect_filled(
         rect.translate(egui::vec2(0.0, shadow_y)),
         radius,
@@ -832,7 +820,6 @@ fn paint_depth_button(
         egui::StrokeKind::Inside,
     );
 
-    // Subtle top highlight rim for physical depth
     if !pressed {
         let inset = (radius * 0.55).min(body_rect.width() * 0.28);
         let top_highlight = egui::Rect::from_min_max(
@@ -845,7 +832,6 @@ fn paint_depth_button(
     body_rect
 }
 
-/// Clean horizontal line track with a tactile 3D vertical rounded-rectangle fader thumb (`──[▭]──`).
 fn draw_fader_slider(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -870,14 +856,12 @@ fn draw_fader_slider(
     let t = ratio.clamp(0.0, 1.0);
     let painter = ui.painter();
 
-    // Recessed horizontal track line
     painter.rect_filled(
         track_rect,
         track_h * 0.5,
         egui::Color32::from_rgb(72, 78, 92),
     );
 
-    // Active progress line up to the knob
     if t > 0.005 {
         let fill_rect = egui::Rect::from_min_size(
             track_rect.min,
@@ -886,7 +870,6 @@ fn draw_fader_slider(
         painter.rect_filled(fill_rect, track_h * 0.5, accent);
     }
 
-    // Small raised 3D vertical rounded-rectangle thumb knob (`[▭]`)
     let knob_x = track_rect.left() + track_rect.width() * t;
     let knob_size = if resp.hovered() || resp.dragged() {
         egui::vec2(10.0, 19.0)
@@ -896,7 +879,6 @@ fn draw_fader_slider(
     let knob_rect =
         egui::Rect::from_center_size(egui::pos2(knob_x, track_rect.center().y), knob_size);
 
-    // Knob drop shadow + raised body + top highlight
     painter.rect_filled(
         knob_rect.translate(egui::vec2(0.0, 2.0)),
         3.0,
@@ -988,61 +970,6 @@ fn paint_speaker_icon(painter: &egui::Painter, center: egui::Pos2, muted: bool, 
             s,
         );
     }
-}
-
-/// Fullscreen rounded-square icon matching `input_file_2.png`:
-/// 4 sweeping curved corner arcs + bold centered `F`.
-fn paint_fullscreen_f_icon(painter: &egui::Painter, rect: egui::Rect, is_fullscreen: bool) {
-    let area = rect.shrink(5.5);
-    let r = (area.width().min(area.height()) * 0.34).max(6.0);
-    let color = egui::Color32::from_gray(244);
-    let arc_color = if is_fullscreen {
-        egui::Color32::from_rgb(215, 232, 255)
-    } else {
-        egui::Color32::from_gray(225)
-    };
-
-    // 4 corner arc centers & sweep angles (in degrees, +y downward)
-    let corners = [
-        (
-            egui::pos2(area.left() + r, area.top() + r),
-            155.0_f32,
-            295.0_f32,
-        ),
-        (egui::pos2(area.right() - r, area.top() + r), 245.0, 385.0),
-        (
-            egui::pos2(area.right() - r, area.bottom() - r),
-            -25.0,
-            115.0,
-        ),
-        (egui::pos2(area.left() + r, area.bottom() - r), 65.0, 205.0),
-    ];
-
-    let steps = 14usize;
-    for (center, start_deg, end_deg) in corners {
-        for s in 0..steps {
-            let t0 = s as f32 / steps as f32;
-            let t1 = (s + 1) as f32 / steps as f32;
-            let a0 = (start_deg + (end_deg - start_deg) * t0).to_radians();
-            let a1 = (start_deg + (end_deg - start_deg) * t1).to_radians();
-            let p0 = center + egui::vec2(a0.cos() * r, a0.sin() * r);
-            let p1 = center + egui::vec2(a1.cos() * r, a1.sin() * r);
-
-            // Tapering thickness at the tips like the brush arcs in `input_file_2.png`
-            let mid = ((t0 + t1) * 0.5 - 0.5).abs() * 2.0;
-            let width = 1.8 - mid * 0.9;
-            painter.line_segment([p0, p1], egui::Stroke::new(width, arc_color));
-        }
-    }
-
-    // Bold centered `F`
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "F",
-        egui::FontId::proportional(15.5),
-        color,
-    );
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {

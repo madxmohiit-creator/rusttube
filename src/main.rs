@@ -7,12 +7,16 @@ mod ui_settings;
 mod youtube;
 
 use algo_cache::AlgoCache;
+use alhazen_core::{Player, PlayerConfig, Source};
 use eframe::egui;
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
+use ui_feed::{FeedAction, FeedPreviewState};
 use ui_player::{PlayerAction, PlayerSession, PlayerUiState};
 use ui_settings::{AppSettings, SettingsAction};
-use youtube::{FeedTab, StreamSource, VideoItem};
+use youtube::{ContinuationTarget, FeedPage, FeedTab, StreamSource, VideoItem};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -33,7 +37,11 @@ enum BgMessage {
     FeedDone {
         req_id: u64,
         tab: FeedTab,
-        result: Result<Vec<VideoItem>, String>,
+        result: Result<FeedPage, String>,
+    },
+    MoreFeedDone {
+        req_id: u64,
+        result: Result<FeedPage, String>,
     },
     PlayerReady {
         play_id: u64,
@@ -42,6 +50,11 @@ enum BgMessage {
     RelatedReady {
         play_id: u64,
         videos: Vec<VideoItem>,
+    },
+    PreviewReady {
+        req_id: u64,
+        video_id: String,
+        result: Result<Player, String>,
     },
 }
 
@@ -60,6 +73,10 @@ struct RustTubeApp {
     active_tab: FeedTab,
 
     results: Vec<VideoItem>,
+    shorts: Vec<VideoItem>,
+    continuation: Option<ContinuationTarget>,
+    is_loading_more: bool,
+
     related_videos: Vec<VideoItem>,
     view: ViewMode,
     paused_from_watch: Option<VideoItem>,
@@ -80,9 +97,11 @@ struct RustTubeApp {
 
     active_feed_id: u64,
     active_play_id: u64,
+    active_preview_id: u64,
 
     session: Option<PlayerSession>,
     player_ui: PlayerUiState,
+    preview_ui: FeedPreviewState,
 
     tx: Sender<BgMessage>,
     rx: Receiver<BgMessage>,
@@ -104,6 +123,9 @@ impl RustTubeApp {
             nav_anim_t: 0.0,
             active_tab: FeedTab::Home,
             results: initial_results,
+            shorts: Vec::new(),
+            continuation: None,
+            is_loading_more: false,
             related_videos: Vec::new(),
             view: ViewMode::Feed,
             paused_from_watch: None,
@@ -120,14 +142,23 @@ impl RustTubeApp {
             status_msg: "Loading Home feed...".to_string(),
             active_feed_id: 0,
             active_play_id: 0,
+            active_preview_id: 0,
             session: None,
             player_ui: PlayerUiState::default(),
+            preview_ui: FeedPreviewState::default(),
             tx,
             rx,
         };
 
         app.load_tab(FeedTab::Home, cc.egui_ctx.clone());
         app
+    }
+
+    fn stop_hover_preview(&mut self) {
+        self.active_preview_id += 1;
+        self.preview_ui.stop();
+        self.preview_ui.hover_id = None;
+        self.preview_ui.hover_started = None;
     }
 
     fn clear_active_player(&mut self) {
@@ -140,15 +171,20 @@ impl RustTubeApp {
         self.player_ui.video_texture = None;
         self.player_ui.last_pts_key.clear();
         self.player_ui.is_playing = false;
+        self.player_ui.open_menu = None;
+        self.player_ui.seek_drag_ratio = None;
     }
 
     fn load_tab(&mut self, tab: FeedTab, ctx: egui::Context) {
         self.set_fullscreen(false, &ctx);
         self.paused_from_watch = None;
         self.clear_active_player();
+        self.stop_hover_preview();
 
         self.active_tab = tab;
         self.view = ViewMode::Feed;
+        self.continuation = None;
+        self.is_loading_more = false;
         if tab == FeedTab::Home {
             self.home_needs_refresh = false;
         }
@@ -172,10 +208,30 @@ impl RustTubeApp {
         });
     }
 
-    /// Refreshes Home feed in the background without leaving Settings.
+    fn load_more_feed(&mut self, ctx: egui::Context) {
+        let Some(target) = self.continuation.clone() else {
+            return;
+        };
+        if self.is_loading_more || self.is_loading_feed {
+            return;
+        }
+
+        self.is_loading_more = true;
+        let req_id = self.active_feed_id;
+        let algo_on = self.settings.algo_caching;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = youtube::fetch_continuation(target, algo_on);
+            let _ = tx.send(BgMessage::MoreFeedDone { req_id, result });
+            ctx.request_repaint();
+        });
+    }
+
     fn refresh_home_quietly(&mut self, ctx: egui::Context) {
         self.active_tab = FeedTab::Home;
         self.home_needs_refresh = false;
+        self.continuation = None;
+        self.is_loading_more = false;
         self.active_feed_id += 1;
         let req_id = self.active_feed_id;
         self.is_loading_feed = true;
@@ -203,6 +259,7 @@ impl RustTubeApp {
         self.set_fullscreen(false, &ctx);
         self.paused_from_watch = None;
         self.clear_active_player();
+        self.stop_hover_preview();
 
         if self.settings.algo_caching {
             self.algo_cache.record_search(&query);
@@ -211,6 +268,8 @@ impl RustTubeApp {
 
         self.active_tab = FeedTab::Search;
         self.view = ViewMode::Feed;
+        self.continuation = None;
+        self.is_loading_more = false;
         self.active_feed_id += 1;
         let req_id = self.active_feed_id;
         self.is_loading_feed = true;
@@ -219,7 +278,7 @@ impl RustTubeApp {
         let algo_on = self.settings.algo_caching;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = youtube::search_videos(&query, algo_on);
+            let result = youtube::search_page(&query, algo_on);
             let _ = tx.send(BgMessage::FeedDone {
                 req_id,
                 tab: FeedTab::Search,
@@ -229,8 +288,45 @@ impl RustTubeApp {
         });
     }
 
+    fn start_hover_preview(&mut self, video_id: String, ctx: egui::Context) {
+        self.active_preview_id += 1;
+        let req_id = self.active_preview_id;
+        let algo_on = self.settings.algo_caching;
+        let tx = self.tx.clone();
+        let vid_clone = video_id.clone();
+
+        std::thread::spawn(move || {
+            let result = youtube::resolve_stream_source(&vid_clone, algo_on).and_then(|source| {
+                let q_idx = source.preview_quality_index();
+                let a_idx = source.default_audio_index();
+                let prepared = source.prepare_url(q_idx, a_idx);
+                let parsed =
+                    Source::parse(&prepared.url).map_err(|e| format!("Invalid preview: {e}"))?;
+                let player = Player::open(parsed, PlayerConfig::default())
+                    .map_err(|e| format!("Preview failed: {e}"))?;
+                if let Some(flag) = prepared._stop_proxy {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(2));
+                        flag.store(true, Ordering::Relaxed);
+                    });
+                }
+                player.set_volume(0.0);
+                player.play();
+                Ok(player)
+            });
+
+            let _ = tx.send(BgMessage::PreviewReady {
+                req_id,
+                video_id: vid_clone,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     fn open_video(&mut self, video: VideoItem, ctx: egui::Context) {
         self.paused_from_watch = None;
+        self.stop_hover_preview();
         self.clear_active_player();
 
         if self.settings.algo_caching {
@@ -251,21 +347,27 @@ impl RustTubeApp {
         };
         self.view = ViewMode::Watch(video);
 
-        // Fetch playback stream
         let tx = self.tx.clone();
         let ctx_stream = ctx.clone();
         let vid_stream = video_id.clone();
         std::thread::spawn(move || {
             let result = youtube::resolve_stream_source(&vid_stream, algo_on).and_then(|source| {
+                let default_quality = source.default_quality_index();
                 let default_audio = source.default_audio_index();
-                ui_player::open_player_session(source, 0, default_audio, Duration::ZERO, vol, false)
+                ui_player::open_player_session(
+                    source,
+                    default_quality,
+                    default_audio,
+                    Duration::ZERO,
+                    vol,
+                    false,
+                )
             });
 
             let _ = tx.send(BgMessage::PlayerReady { play_id, result });
             ctx_stream.request_repaint();
         });
 
-        // Fetch YouTube's official Up Next / Related suggestions in parallel
         let tx_rel = self.tx.clone();
         std::thread::spawn(move || {
             if let Ok(videos) = youtube::fetch_related_videos(&video_id, algo_on) {
@@ -322,6 +424,7 @@ impl RustTubeApp {
 
     fn open_settings(&mut self, ctx: &egui::Context) {
         self.set_fullscreen(false, ctx);
+        self.stop_hover_preview();
         self.sidebar_open = false;
 
         if let ViewMode::Watch(video) = &self.view {
@@ -364,21 +467,52 @@ impl RustTubeApp {
                         continue;
                     }
                     self.is_loading_feed = false;
+                    self.is_loading_more = false;
                     match result {
-                        Ok(videos) => {
+                        Ok(page) => {
                             if self.settings.algo_caching {
                                 self.algo_cache.visitor_data = youtube::current_visitor_data();
                                 if tab == FeedTab::Home {
-                                    self.algo_cache.set_cached_home(&videos);
+                                    self.algo_cache.set_cached_home(&page.videos);
                                 } else {
                                     self.algo_cache.save();
                                 }
                             }
                             self.status_msg =
-                                format!("{}  •  {} videos", tab.label(), videos.len());
-                            self.results = videos;
+                                format!("{}  •  {} videos", tab.label(), page.videos.len());
+                            self.results = page.videos;
+                            self.shorts = page.shorts;
+                            self.continuation = page.continuation;
                         }
                         Err(err) => self.status_msg = err,
+                    }
+                }
+                BgMessage::MoreFeedDone { req_id, result } => {
+                    if req_id != self.active_feed_id {
+                        continue;
+                    }
+                    self.is_loading_more = false;
+                    if let Ok(page) = result {
+                        let mut existing: HashSet<String> =
+                            self.results.iter().map(|v| v.id.clone()).collect();
+                        for v in page.videos {
+                            if existing.insert(v.id.clone()) {
+                                self.results.push(v);
+                            }
+                        }
+                        let mut existing_s: HashSet<String> =
+                            self.shorts.iter().map(|v| v.id.clone()).collect();
+                        for s in page.shorts {
+                            if existing_s.insert(s.id.clone()) {
+                                self.shorts.push(s);
+                            }
+                        }
+                        self.continuation = page.continuation;
+                        self.status_msg = format!(
+                            "{}  •  {} videos",
+                            self.active_tab.label(),
+                            self.results.len()
+                        );
                     }
                 }
                 BgMessage::PlayerReady { play_id, result } => {
@@ -410,6 +544,24 @@ impl RustTubeApp {
                         self.related_videos = videos;
                     }
                 }
+                BgMessage::PreviewReady {
+                    req_id,
+                    video_id,
+                    result,
+                } => {
+                    if req_id != self.active_preview_id
+                        || !matches!(self.view, ViewMode::Feed)
+                        || self.preview_ui.hover_id.as_deref() != Some(&video_id)
+                    {
+                        continue;
+                    }
+                    if let Ok(player) = result {
+                        self.preview_ui.playing_id = Some(video_id);
+                        self.preview_ui.player = Some(player);
+                        self.preview_ui.texture = None;
+                        self.preview_ui.last_pts_key.clear();
+                    }
+                }
             }
         }
     }
@@ -418,6 +570,7 @@ impl RustTubeApp {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
 
         if minimized && !self.was_minimized {
+            self.stop_hover_preview();
             if matches!(self.view, ViewMode::Watch(_)) {
                 if !self.settings.background_playback {
                     if let Some(sess) = &self.session {
@@ -515,6 +668,33 @@ fn draw_hamburger_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
             );
             ui.painter().rect_filled(bar, 1.4, color);
         }
+    }
+    resp
+}
+
+fn draw_magnifier_button(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 34.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        ui.painter().rect(
+            rect,
+            8.0,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let color = visuals.text_color();
+        let lens_center = rect.center() + egui::vec2(-3.5, 0.0);
+        ui.painter()
+            .circle_stroke(lens_center, 6.2, egui::Stroke::new(2.2, color));
+        ui.painter().line_segment(
+            [
+                lens_center + egui::vec2(6.2, 0.0),
+                lens_center + egui::vec2(13.5, 0.0),
+            ],
+            egui::Stroke::new(2.2, color),
+        );
     }
     resp
 }
@@ -638,15 +818,17 @@ impl eframe::App for RustTubeApp {
                         });
 
                     ui.add_space(6.0);
-                    if (ui
-                        .add_sized(
+                    let search_clicked = if self.settings.redesigned_home {
+                        draw_magnifier_button(ui).on_hover_text("Find").clicked()
+                    } else {
+                        ui.add_sized(
                             [64.0, 34.0],
                             egui::Button::new(egui::RichText::new("Find").size(14.5)),
                         )
                         .clicked()
-                        || enter_pressed)
-                        && !self.is_loading_feed
-                    {
+                    };
+
+                    if (search_clicked || enter_pressed) && !self.is_loading_feed {
                         self.start_search(ui.ctx().clone());
                     }
 
@@ -655,7 +837,16 @@ impl eframe::App for RustTubeApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(&self.status_msg).weak().size(12.0));
+                        if self.settings.redesigned_home {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(self.active_tab.label())
+                                    .strong()
+                                    .size(17.0),
+                            );
+                        } else {
+                            ui.label(egui::RichText::new(&self.status_msg).weak().size(12.0));
+                        }
                     });
                 });
                 ui.add_space(7.0);
@@ -744,14 +935,34 @@ impl eframe::App for RustTubeApp {
                         );
                     }
                 }
-            } else if let Some(video) =
-                ui_feed::draw_feed_grid(ui, &self.results, self.settings.edge_blur)
-            {
-                self.open_video(video, ui.ctx().clone());
+            } else {
+                let is_home = self.active_tab == FeedTab::Home;
+                let has_more = self.continuation.is_some();
+                match ui_feed::draw_feed_grid(
+                    ui,
+                    &self.results,
+                    &self.shorts,
+                    self.settings.redesigned_home,
+                    is_home,
+                    self.settings.edge_blur,
+                    self.is_loading_more,
+                    has_more,
+                    &mut self.preview_ui,
+                ) {
+                    FeedAction::None => {}
+                    FeedAction::OpenVideo(video) => {
+                        self.open_video(video, ui.ctx().clone());
+                    }
+                    FeedAction::StartPreview(vid) => {
+                        self.start_hover_preview(vid, ui.ctx().clone());
+                    }
+                    FeedAction::LoadMore => {
+                        self.load_more_feed(ui.ctx().clone());
+                    }
+                }
             }
         });
 
-        // Animated Sliding Hamburger Navigation Drawer + Click-Outside Backdrop
         if nav_progress > 0.001 && !in_watch_fullscreen {
             let cp_rect = cp_resp.response.rect;
             let drawer_w = 178.0;
@@ -762,7 +973,6 @@ impl eframe::App for RustTubeApp {
                 egui::pos2(visible_right, cp_rect.bottom()),
             );
 
-            // Backdrop to dim main area and catch clicks outside the drawer
             if self.sidebar_open && visible_right < cp_rect.right() {
                 let backdrop_rect = egui::Rect::from_min_max(
                     egui::pos2(visible_right, cp_rect.top()),
@@ -785,7 +995,6 @@ impl eframe::App for RustTubeApp {
                     });
             }
 
-            // Also close if user clicks in top_bar outside hamburger & drawer
             if self.sidebar_open && nav_progress > 0.1 {
                 let outside_top_click = ui.ctx().input(|i| {
                     i.pointer.primary_pressed()
